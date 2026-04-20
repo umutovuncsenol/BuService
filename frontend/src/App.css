@@ -314,7 +314,11 @@ body {
   border-bottom: 1.5px solid var(--border-light);
   flex-shrink: 0;
 }
-.panel-stops { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
+.panel-stops {
+  flex: 1; min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  border-bottom: 1.5px solid var(--border-light);
+}
 
 .panel-label {
   font-size: 11px; font-weight: 700;

@@ -297,8 +297,8 @@ export default function App() {
           </div>
 
           {/* Stops */}
-          <div className="panel-block panel-stops">
-            <div className="panel-label">{ROUTE_NAMES[selectedLine]}</div>
+          <div className="panel-stops">
+            <div className="panel-label" style={{padding: "12px 16px 6px"}}>{ROUTE_NAMES[selectedLine]}</div>
             <div className="stop-scroll-list">
               {lineStops.map((stop, i) => (
                 <button key={stop.stop_id}
