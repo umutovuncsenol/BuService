@@ -156,6 +156,98 @@ def fetch_weather():
         }
 
 
+def load_trips():
+    import csv
+    trips_file = os.path.join(os.path.dirname(__file__), "bus_trips.csv")
+    trips: dict[str, list] = {}
+    if not os.path.isfile(trips_file):
+        return trips
+    with open(trips_file, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            line = row["line_id"]
+            if line not in trips:
+                trips[line] = []
+            # store only time-of-day in minutes
+            dep_str = row["planned_departure"]  # "2025-03-01 05:30:00"
+            h, m = int(dep_str[11:13]), int(dep_str[14:16])
+            trips[line].append(h * 60 + m)
+    for line in trips:
+        trips[line] = sorted(set(trips[line]))
+    return trips
+
+
+def load_stop_travel_times():
+    import csv
+    stops_file = os.path.join(os.path.dirname(__file__), "bus_stops.csv")
+    # {line_id: {stop_sequence: cumulative_scheduled_min}}
+    result: dict[str, dict[int, float]] = {}
+    if not os.path.isfile(stops_file):
+        return result
+    with open(stops_file, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            line = row["line_id"]
+            seq = int(row["stop_sequence"])
+            t = float(row["scheduled_travel_time_min"])
+            if line not in result:
+                result[line] = {}
+            result[line][seq] = t
+    # convert per-stop times to cumulative from stop 1
+    for line, seqs in result.items():
+        cumulative = 0.0
+        for seq in sorted(seqs):
+            cumulative += seqs[seq]
+            seqs[seq] = cumulative
+    return result
+
+
+def load_stop_coords():
+    import csv
+    stops_file = os.path.join(os.path.dirname(__file__), "bus_stops.csv")
+    # {line_id: [{seq, lat, lon}]}
+    result: dict[str, list] = {}
+    if not os.path.isfile(stops_file):
+        return result
+    with open(stops_file, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            line = row["line_id"]
+            if line not in result:
+                result[line] = []
+            result[line].append({
+                "seq": int(row["stop_sequence"]),
+                "lat": float(row["latitude"]),
+                "lon": float(row["longitude"]),
+            })
+    for line in result:
+        result[line].sort(key=lambda x: x["seq"])
+    return result
+
+
+def minutes_to_next_bus(line_id: str, stop_sequence: int) -> float:
+    import datetime
+    tz = datetime.timezone(datetime.timedelta(hours=3))
+    now = datetime.datetime.now(tz)
+    now_min = now.hour * 60 + now.minute + now.second / 60
+
+    trips = models.get("trips", {})
+    travel_times = models.get("travel_times", {})
+
+    departures = trips.get(line_id, [])
+    cum_time = travel_times.get(line_id, {}).get(stop_sequence, 0.0)
+
+    # arrival time at this stop for each trip (minutes since midnight)
+    arrivals = [(d + cum_time) % 1440 for d in departures]
+    arrivals.sort()
+
+    # find next arrival after now
+    future = [a for a in arrivals if a > now_min]
+    if future:
+        return round(future[0] - now_min, 1)
+    # wrap around midnight
+    if arrivals:
+        return round((arrivals[0] + 1440) - now_min, 1)
+    return 15.0
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from catboost import CatBoostRegressor
@@ -165,6 +257,9 @@ async def lifespan(app: FastAPI):
     models["crowd"].load_model(os.path.join(MODELS_DIR, "model_crowd.cbm"))
     with open(os.path.join(MODELS_DIR, "encoders.json")) as f:
         models["encoders"] = json.load(f)
+    models["trips"] = load_trips()
+    models["travel_times"] = load_stop_travel_times()
+    models["stop_coords"] = load_stop_coords()
     yield
     models.clear()
 
@@ -201,6 +296,9 @@ def predict(req: PredictRequest):
     enc = models["encoders"]
     time_bucket = req.time_bucket if req.time_bucket else get_time_bucket(req.hour_of_day)
 
+    real_minutes = minutes_to_next_bus(req.line_id, req.stop_sequence)
+    model_minutes = min(real_minutes, 60.0)  # cap for model input
+
     def encode(mapping: dict, key: str) -> int:
         return mapping.get(key, 0)
 
@@ -215,7 +313,7 @@ def predict(req: PredictRequest):
         encode(enc["weather_condition"], req.weather_condition),
         encode(enc["traffic_level"], req.traffic_level),
         req.speed_factor,
-        req.minutes_to_next_bus,
+        model_minutes,
         req.dwell_time_min,
         req.passengers_boarding,
         req.passengers_alighting,
@@ -225,12 +323,78 @@ def predict(req: PredictRequest):
     delay = float(models["delay"].predict(X)[0])
     crowd = float(models["crowd"].predict(X)[0])
 
+    departures = models.get("trips", {}).get(req.line_id, [])
+    first_dep = departures[0] if departures else None
+    first_departure_time = f"{first_dep // 60:02d}:{first_dep % 60:02d}" if first_dep is not None else None
+
     return {
         "predicted_delay_min": round(delay, 2),
         "predicted_passengers_waiting": round(crowd, 1),
         "delay_level": get_delay_level(delay),
         "crowd_level": get_crowd_level(crowd),
+        "minutes_to_next_bus": real_minutes,
+        "first_departure_time": first_departure_time,
     }
+
+
+@app.get("/api/bus-position/{line_id}")
+def bus_position(line_id: str):
+    import datetime
+    tz = datetime.timezone(datetime.timedelta(hours=3))
+    now = datetime.datetime.now(tz)
+    now_min = now.hour * 60 + now.minute + now.second / 60
+
+    departures = models.get("trips", {}).get(line_id, [])
+    travel_times = models.get("travel_times", {}).get(line_id, {})
+    stop_coords = models.get("stop_coords", {}).get(line_id, [])
+
+    if not departures or not stop_coords:
+        return {"latitude": None, "longitude": None}
+
+    sorted_seqs = sorted(travel_times.keys())
+    last_cum = travel_times[sorted_seqs[-1]]
+
+    # find the most recently departed trip that is currently running
+    active_dep = None
+    for dep in sorted(departures, reverse=True):
+        elapsed = now_min - dep
+        if elapsed < 0:
+            elapsed += 1440
+        if 0 <= elapsed <= last_cum + 5:
+            active_dep = dep
+            break
+
+    if active_dep is None:
+        # no active trip — show bus at first stop
+        return {"latitude": stop_coords[0]["lat"], "longitude": stop_coords[0]["lon"], "active": False}
+
+    elapsed = now_min - active_dep
+    if elapsed < 0:
+        elapsed += 1440
+
+    # find which segment the bus is in
+    coords_by_seq = {s["seq"]: s for s in stop_coords}
+    prev_seq, prev_cum = sorted_seqs[0], 0.0
+    for seq in sorted_seqs:
+        cum = travel_times[seq]
+        if elapsed <= cum:
+            # bus is between prev_seq and seq
+            seg_duration = cum - prev_cum
+            seg_elapsed = elapsed - prev_cum
+            t = (seg_elapsed / seg_duration) if seg_duration > 0 else 0
+            p = coords_by_seq.get(prev_seq)
+            n = coords_by_seq.get(seq)
+            if p and n:
+                lat = p["lat"] + (n["lat"] - p["lat"]) * t
+                lon = p["lon"] + (n["lon"] - p["lon"]) * t
+                return {"latitude": round(lat, 6), "longitude": round(lon, 6), "active": True,
+                        "between": [prev_seq, seq], "progress": round(t, 2)}
+            break
+        prev_seq, prev_cum = seq, cum
+
+    # trip completed — show at last stop
+    last = coords_by_seq.get(sorted_seqs[-1])
+    return {"latitude": last["lat"], "longitude": last["lon"], "active": False}
 
 
 @app.get("/api/weather")
