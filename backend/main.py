@@ -58,7 +58,40 @@ def get_crowd_level(passengers: float) -> str:
         return "high"
 
 
+def get_time_traffic(hour: int) -> int:
+    """Returns a traffic pressure score 0-3 based on time of day."""
+    # Morning rush: 07:30-09:00, Lunch: 12:00-13:30, Evening rush: 17:00-19:00
+    if 7 <= hour < 9:
+        return 3   # peak
+    elif hour == 9:
+        return 2   # tapering off
+    elif 12 <= hour < 14:
+        return 2   # lunch rush
+    elif 17 <= hour < 19:
+        return 3   # peak
+    elif hour == 19:
+        return 2   # tapering off
+    elif 6 <= hour < 23:
+        return 1   # normal daytime
+    else:
+        return 0   # night (23:00-06:00)
+
+
+def combine_traffic(weather_score: int, time_score: int) -> str:
+    total = weather_score + time_score
+    if total >= 5:
+        return "congested"
+    elif total >= 3:
+        return "high"
+    elif total >= 1:
+        return "moderate"
+    return "low"
+
+
 def fetch_weather():
+    import datetime
+    hour = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).hour
+
     url = (
         f"https://api.open-meteo.com/v1/forecast"
         f"?latitude={SIVAS_LAT}&longitude={SIVAS_LON}"
@@ -90,13 +123,15 @@ def fetch_weather():
             condition = "clear"
 
         if wind > 40 or code in [95, 96, 99]:
-            traffic = "congested"
+            weather_score = 3
         elif precip > 2 or code in [71, 73, 75]:
-            traffic = "high"
+            weather_score = 2
         elif precip > 0 or wind > 20:
-            traffic = "moderate"
+            weather_score = 1
         else:
-            traffic = "low"
+            weather_score = 0
+
+        traffic = combine_traffic(weather_score, get_time_traffic(hour))
 
         return {
             "temperature": round(temp, 1),
@@ -105,15 +140,19 @@ def fetch_weather():
             "condition": condition,
             "traffic_level": traffic,
             "weathercode": code,
+            "hour": hour,
         }
     except Exception:
+        import datetime
+        hour = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).hour
         return {
             "temperature": None,
             "precipitation": 0,
             "windspeed": 0,
             "condition": "clear",
-            "traffic_level": "moderate",
+            "traffic_level": combine_traffic(0, get_time_traffic(hour)),
             "weathercode": 0,
+            "hour": hour,
         }
 
 
