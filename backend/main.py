@@ -6,11 +6,15 @@ from pydantic import BaseModel
 import json
 import os
 import numpy as np
+import urllib.request
 
 MODELS_DIR = os.path.join(os.path.dirname(__file__), "models")
 FRONTEND_DIST = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
 
 models = {}
+
+SIVAS_LAT = 39.7477
+SIVAS_LON = 37.0179
 
 
 def get_time_bucket(hour: int) -> str:
@@ -52,6 +56,65 @@ def get_crowd_level(passengers: float) -> str:
         return "medium"
     else:
         return "high"
+
+
+def fetch_weather():
+    url = (
+        f"https://api.open-meteo.com/v1/forecast"
+        f"?latitude={SIVAS_LAT}&longitude={SIVAS_LON}"
+        f"&current=temperature_2m,precipitation,windspeed_10m,weathercode"
+        f"&timezone=Europe/Istanbul"
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read())
+        current = data["current"]
+        temp = current["temperature_2m"]
+        precip = current["precipitation"]
+        wind = current["windspeed_10m"]
+        code = current["weathercode"]
+
+        if code in [71, 73, 75, 77, 85, 86]:
+            condition = "snow"
+        elif code in [51, 53, 55, 61, 63, 65, 80, 81, 82]:
+            condition = "rain"
+        elif code in [45, 48]:
+            condition = "fog"
+        elif code in [95, 96, 99]:
+            condition = "wind"
+        elif code == 0:
+            condition = "clear"
+        elif code in [1, 2, 3]:
+            condition = "cloudy"
+        else:
+            condition = "clear"
+
+        if wind > 40 or code in [95, 96, 99]:
+            traffic = "congested"
+        elif precip > 2 or code in [71, 73, 75]:
+            traffic = "high"
+        elif precip > 0 or wind > 20:
+            traffic = "moderate"
+        else:
+            traffic = "low"
+
+        return {
+            "temperature": round(temp, 1),
+            "precipitation": round(precip, 1),
+            "windspeed": round(wind, 1),
+            "condition": condition,
+            "traffic_level": traffic,
+            "weathercode": code,
+        }
+    except Exception:
+        return {
+            "temperature": None,
+            "precipitation": 0,
+            "windspeed": 0,
+            "condition": "clear",
+            "traffic_level": "moderate",
+            "weathercode": 0,
+        }
 
 
 @asynccontextmanager
@@ -97,7 +160,6 @@ class PredictRequest(BaseModel):
 @app.post("/api/predict")
 def predict(req: PredictRequest):
     enc = models["encoders"]
-
     time_bucket = req.time_bucket if req.time_bucket else get_time_bucket(req.hour_of_day)
 
     def encode(mapping: dict, key: str) -> int:
@@ -132,6 +194,11 @@ def predict(req: PredictRequest):
     }
 
 
+@app.get("/api/weather")
+def weather():
+    return fetch_weather()
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
@@ -139,18 +206,39 @@ def health():
 
 @app.get("/api/stops")
 def stops():
-    enc = models["encoders"]
-    stop_ids = list(enc["stop_id"].keys())
-    result = {}
-    for stop_id in stop_ids:
-        parts = stop_id.split("-")
-        if len(parts) == 3:
-            line = parts[1]
-            if line not in result:
-                result[line] = []
-            result[line].append(stop_id)
-    for line in result:
-        result[line].sort()
+    import csv
+    stops_file = os.path.join(os.path.dirname(__file__), "bus_stops.csv")
+    result: dict = {}
+    if os.path.isfile(stops_file):
+        with open(stops_file, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                line = row["line_id"]
+                if line not in result:
+                    result[line] = []
+                result[line].append({
+                    "stop_id": row["stop_id"],
+                    "stop_sequence": int(row["stop_sequence"]),
+                    "latitude": float(row["latitude"]),
+                    "longitude": float(row["longitude"]),
+                    "stop_type": row["stop_type"],
+                    "line_name": row["line_name"],
+                    "is_terminal": row["is_terminal"] == "1",
+                    "is_transfer_hub": row["is_transfer_hub"] == "1",
+                    "shelter_available": row["shelter_available"] == "1",
+                })
+        for line in result:
+            result[line].sort(key=lambda x: x["stop_sequence"])
+    else:
+        enc = models["encoders"]
+        for stop_id in enc["stop_id"]:
+            parts = stop_id.split("-")
+            if len(parts) == 3:
+                line = parts[1]
+                if line not in result:
+                    result[line] = []
+                result[line].append({"stop_id": stop_id, "stop_sequence": len(result[line]) + 1,
+                                     "latitude": 39.75, "longitude": 37.02, "stop_type": "regular",
+                                     "line_name": line, "is_terminal": False})
     return result
 
 
